@@ -80,9 +80,37 @@ the n-gram table on disk.
 - Vision label reads: 0 misses in 48. Prefix-cache reuse: greedy answers identical cold and reused.
 - Four concurrent requests for ~25 minutes of EvalPlus generation: no engine errors.
 
+## Lossless capacity and speed
+
+Each step on top of the previous one (fp8 KV, fp8 head, MTP-5 with the 12-08 head, 262k window for the pool column).
+The target verifies every drafted token and the embeddings keep their values, so none of these change outputs.
+
+| step | KV pool | code / edit / short | accepted per step | decode 24k / 110k / 189k |
+|---|---|---|---|---|
+| BF16 MTP layer | 318,317 | 174 / 233 / 171 | 2.82 | 153 / 152 / 151 |
+| + int4 MTP draft, group 32 (`patches/mtp_int4.py`) | 393,216 | 173 / 238 / 176 | 2.83 | — |
+| + input embeddings in host RAM (`patches/embed_uva.py`) | 461,305 | 174 / 238 / 177 | 2.76 | 153 / 151 / 144 |
+| + draft vocabulary trimmed to 98,304 ids (`patches/draft_vocab_trim.py`) | 456,198 | 191 / 261 / 194 | 2.71 | 156 / 180 / 170 |
+
+- **int4 MTP draft.** Routed experts only, round-to-nearest symmetric int4. Relative weight error averages 0.103 at
+  group 32 and 0.129 at group 128. Per-position acceptance at group 32 (82 / 65 / 54 / 44 / 37%) matches the BF16
+  layer (81 / 67 / 54 / 44 / 37%); group 128 dips slightly (2.78 accepted per step) for 3k more pool.
+- **Embeddings in host RAM.** Frees 0.95 GiB. Cold prefill is unchanged (9.2 s at 34k, 42.6 s at 127k with and without).
+- **Draft vocabulary trim.** The draft head shrinks from 0.51 to 0.20 GB per read (98,816 rows: 98,304 ids + the
+  special block from 248,044, padded to 256). On one GPU the trimmed fp8 head takes 0.56 ms per call vs 1.17 ms. Five
+  draft reads per step make it +10% on short prompts and +18% at 110–189k; the trimmed copy costs ~5k tokens of pool.
+- **Window.** With ~456k of pool, `--max-model-len 389120` serves one ~380k session: a 373k-token prompt found 8/8
+  needles, 188–192 s to first token, ~190–200 tok/s decode.
+
 ## Rejected or not needed
 
 - **SYCL sparse-attention kernel** (vllm#72112): closed upstream; the Triton QSA kernel on main is faster.
+- **fp16 GDN state** (`--mamba-ssm-cache-dtype float16`): +53k pool (461k → 514k) and slightly faster, needles 8/8 at
+  128k and 240k, but against float32 state confident flips roughly double over the noise floor on text (1.2% vs 0.53%)
+  and rise on code (0.50% vs 0.25%), about twice the drift the fp8 head adds. Not the same accuracy; kept at float32.
+- **`index_share_for_mtp_iteration`** (draft steps reuse the first step's sparse-attention indices): no reliable gain.
+  Alone: code −5%, decode −8% / +12% / +5% at 24k / 110k / 189k; on top of the trim: code −4%, decode within the ±10%
+  single-run spread, acceptance 2.67 vs 2.71.
 - **INT8 LM head** (vllm#72563): correct, slower than BF16 (see above).
 - **Pinning the n-gram table in RAM**: about +3% decode in published single-B70 numbers, 50 s slower startup, and
   20 GB of pinned host memory. `disk_offload` reads through the page cache, so hot rows stay in RAM anyway.

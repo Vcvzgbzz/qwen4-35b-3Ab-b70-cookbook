@@ -9,37 +9,33 @@ blocks it. Move an entry to [FINDINGS.md](FINDINGS.md) once it has been measured
    (0.79 GB BF16) proposing 7 tokens. On Qwen3.8-27B the same change was +19% code and +36% edit over MTP-5; llama.cpp
    reports 87% acceptance on code for the Qwen4 drafter. Blocked on vLLM: three competing PRs add the auxiliary
    hidden-state capture (#72364 is the one with the `block_input` tap this drafter needs), none covers the XPU model
-   file `qwen4_exp/xpu/model.py`. On a 3B-active target the BF16 drafter is ~35% of a step's bytes, so int4 drafter
-   weights matter more than they did on the dense 27B.
-2. **int4 MTP layer.** The MTP layer is 1.6 GiB of BF16 read on every draft step. int4 weights cut the draft cost and free
-   ~1.2 GiB, roughly +90k tokens of fp8 KV.
-3. **Trimmed draft vocabulary.** Each MTP draft step scores the full 248,320-token head. Scoring only the first 98,304 ids
-   plus specials cut draft-head reads ~60% on Qwen3.8 (+5–7%); the target still verifies every token.
-4. **Single-card fused decode.** vllm#72307 fuses attention, hyper-connections and MoE into one kernel per layer for TP2
+   file `qwen4_exp/xpu/model.py`. An int4 drafter body and the trimmed draft head would carry over.
+2. **Single-card fused decode.** vllm#72307 fuses attention, hyper-connections and MoE into one kernel per layer for TP2
    and doubles single-request decode on 2× B70 (70 → 144 tok/s at 32k). A TP1 variant would attack the per-layer
-   launch overhead that keeps a 3B-active model far below bandwidth (~33% at raw decode).
-5. **Profile where a decode step goes.** Raw decode is ~73 tok/s against a ~290 tok/s bandwidth ceiling for ~2 GB of
-   active int4 weights. Split time between QSA, GDN, MoE, hyper-connections and the head before choosing a kernel.
-6. **Embeddings in host memory.** The BF16 input embedding table is ~0.95 GiB on the card and read a few rows per step;
-   reading it in place from pinned host memory freed 2.4 GiB on Qwen3.8.
+   launch overhead that keeps a 3B-active model far below bandwidth.
+3. **Profile where a decode step goes.** With the trimmed draft head, short code runs ~196 tok/s at ~2.7 accepted
+   tokens per step. Split the step between QSA, GDN, MoE, hyper-connections, the target head and the draft before
+   choosing the next kernel.
+4. **`index_share_for_mtp_iteration` with repeats.** Single runs were inconclusive (see FINDINGS); three repeats per
+   depth would settle whether it helps at 50–110k.
 
 ## Capacity
 
-7. **KV layer-group padding.** Adding MTP halves the BF16 KV pool (254k → 130k), more than the MTP layer's weights
+5. **KV layer-group padding.** Adding MTP halves the BF16 KV pool (254k → 130k), more than the MTP layer's weights
    explain. On Qwen3.8 an env override of the hybrid KV group size recovered 1.32× pool at no speed cost.
-8. **A long-context entry.** nvfp4 KV + `--max-model-len 409600` serves one ~400k request (8/8 needles at 381k,
-   199 s to first token). Clients with a 300 s header timeout need streaming headers before the first token.
+6. **nvfp4 KV for a longer window.** On the current stack nvfp4 would lift the pool well past 456k, at ~16% slower
+   decode near 200k. Worth it only for sessions beyond ~380k.
 
 ## Quality and behaviour
 
-9. **Thinking-mode speed and quality.** Most numbers here are thinking off. Measure decode with a 2,048-token thinking
+7. **Thinking-mode speed and quality.** Most numbers here are thinking off. Measure decode with a 2,048-token thinking
    budget and EvalPlus with `reasoning_effort: low`.
-10. **Sampling defaults.** Qwen recommends 1.0 / 0.95 / 20 with thinking and 0.7 / 0.8 / 20 + presence 1.5 without.
+8. **Sampling defaults.** Qwen recommends 1.0 / 0.95 / 20 with thinking and 0.7 / 0.8 / 20 + presence 1.5 without.
     A sampled EvalPlus pair per setting (2 seeds each) decides whether a lower default temperature helps here, as it
     did on Qwen3.8 (433.5 → 443).
-11. **Single-tool, thinking-off calls.** Try `tool_choice: "required"` or `reasoning_effort: low` for callers that
+9. **Single-tool, thinking-off calls.** Try `tool_choice: "required"` or `reasoning_effort: low` for callers that
     offer exactly one tool; measure the call rate with `tests/toolrate.py` adapted to one tool.
-12. **Multi-turn tool sessions.** A growing cached history with tool results appended each turn: time per turn and
+10. **Multi-turn tool sessions.** A growing cached history with tool results appended each turn: time per turn and
     reuse, against Qwen3.8's numbers.
 
 ## Watch upstream
