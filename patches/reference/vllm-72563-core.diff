@@ -1,0 +1,54 @@
+diff --git a/vllm/model_executor/kernels/linear/__init__.py b/vllm/model_executor/kernels/linear/__init__.py
+index 195f3352de33..de01116ebb5d 100644
+--- a/vllm/model_executor/kernels/linear/__init__.py
++++ b/vllm/model_executor/kernels/linear/__init__.py
+@@ -607,6 +607,7 @@ def _resolve_backend_kernels(
+     PlatformEnum.XPU: [
+         XPUW4A8IntLinearKernel,
+         XPUwNa16LinearKernel,
++        TritonW4A16LinearKernel,
+     ],
+     PlatformEnum.CPU: [
+         Dynamic4bitLinearKernel,
+diff --git a/vllm/model_executor/kernels/linear/mixed_precision/triton_w4a16.py b/vllm/model_executor/kernels/linear/mixed_precision/triton_w4a16.py
+index 9c02285dc76f..9a63474d7e74 100644
+--- a/vllm/model_executor/kernels/linear/mixed_precision/triton_w4a16.py
++++ b/vllm/model_executor/kernels/linear/mixed_precision/triton_w4a16.py
+@@ -411,10 +411,11 @@ def triton_w4a16_gemm(
+ 
+ 
+ class TritonW4A16LinearKernel(MPLinearKernel):
+-    """Triton-based W4A16 GEMM kernel for ROCm (MI300 and newer).
++    """Triton-based W4A16 GEMM kernel for ROCm (MI300 and newer) and XPU.
+ 
+     Supports GPTQ-format int4 weights (uint4b8 symmetric, uint4 asymmetric)
+-    and, on ROCm, symmetric int8 weights (uint8b128) with grouped quantization.
++    and, on ROCm and XPU, symmetric int8 weights (uint8b128) with grouped
++    quantization.
+     Weight tensors are transposed from the compressed-tensors checkpoint layout
+     to the kernel's [K, N//pack] layout.
+     """
+@@ -428,8 +429,8 @@ def get_min_capability(cls) -> int:
+ 
+     @classmethod
+     def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+-        if not (current_platform.is_rocm() or current_platform.is_cuda()):
+-            return False, "TritonW4A16LinearKernel requires CUDA or ROCm"
++        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
++            return False, "TritonW4A16LinearKernel requires CUDA, ROCm or XPU"
+ 
+         if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
+             return (
+@@ -440,10 +441,10 @@ def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+                 ),
+             )
+ 
+-        if not current_platform.is_rocm() and (
++        if current_platform.is_cuda() and (
+             c.weight_type.size_bits == 8 or c.group_size == 16
+         ):
+-            return False, "8-bit weights and group size 16 are ROCm-only"
++            return False, "8-bit weights and group size 16 are ROCm/XPU-only"
+ 
+         if c.act_type not in (torch.float16, torch.bfloat16):
+             return False, "Only float16/bfloat16 activations are supported"
