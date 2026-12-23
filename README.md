@@ -1,27 +1,37 @@
 # qwen4-b70-cookbook
 
 Qwen4-35B-A3B (MoE, ~3B active) on a single Intel Arc Pro B70, served by a vLLM nightly on XPU with MTP speculative
-decoding. One request can use 389,120 tokens; the KV pool holds ~456k. The serve config, the small patches it needs,
-the tests used to choose it, and a backlog of what to try next ([IDEAS.md](IDEAS.md)).
+decoding and our own decode kernels. One request can use 389,120 tokens; the KV pool holds ~471k. The serve config, the
+patches and kernels it needs, the tests used to choose it, and a backlog of what to try next ([IDEAS.md](IDEAS.md)).
 
 ## Numbers
 
-Single stream, prefix caching on, fp8 LM head, fp8 KV, MTP-5. Compared with Qwen3.8-27B (dense, AutoRound int4,
-DFlash2 drafter, own kernels) on the same card, measured with the same scripts.
+One chat, default sampling (temperature 1.0, top-p 0.95, top-k 20), `tests/sampled_speed.py` and `tests/step_cost.py`.
+Each row adds to the one above it.
 
-| test | Qwen3.8-27B | Qwen4-35B-A3B, BF16 MTP head | Qwen4-35B-A3B, `serve.sh` |
-|---|---|---|---|
-| prose 24k / code / edit / short code (tok/s) | 70 / 171 / 216 / 157 | 100–110 / 174 / 233 / 171 | 113–116 / 192 / 261 / 196 |
-| decode after a cached 24k / 110k / 189k prompt | 86 / 87 / – | 153 / 152 / 151 | 156 / 180 / 170 |
-| cold time to first token, ~33k / ~127k | 19.8 / 111 s | 9.2 / 42.6 s | 9.2 / 42.6 s |
-| repeated 25k prompt, time to first token | 0.2 s | 0.4 s (95% reused) | 0.4 s (95% reused) |
-| multi-needle retrieval, 128k / 240k / 373k (codes found) | 8/8 / 8/8 / – | 8/8 / 8/8 / – | 8/8 / 8/8 / 8/8 (190 s to first token) |
-| EvalPlus HumanEval+ + MBPP+, greedy, thinking off (/542) | 444 | 437 | same outputs (drafting changes only) |
-| context per request / KV pool | 262,144 / ~346k | 262,144 / ~318k | 389,120 / ~456k |
+| setup | prose | code | thinking | 24k prompt | ms per step | KV pool |
+|---|---|---|---|---|---|---|
+| MTP-5, greedy drafts | 114 | 183 | 134 | 135 | – | 492k |
+| + sampled drafts | 119 | 189 | 149 | 147 | 21.3 | 490k |
+| MTP-4 instead of 5 | 121 | 184 | 151 | 149–153 | 19.8 | 499k |
+| + top-k first, int4 draft head | 132 | 190 | 155 | 156–162 | 18.7 | 501k |
+| + vllm#72148 | 133 | 197 | 156 | 160 | 18.3 | 505k |
+| + decode kernels (`serve.sh`) | **166** | **258** | **197** | **202** | **14.2** | 471k |
 
-`serve.sh` adds three lossless changes to the BF16-MTP setup: an int4 copy of the MTP draft layer, the input embedding
-table read from host RAM, and drafts scored over the first 98,304 token ids. The target verifies every drafted token,
-and the embeddings keep their values, so outputs do not change; only speed and memory do.
+Speeds are tok/s. The kernels cover steps of up to 8 rows, which is one chat at a time. With four chats at once each gets
+~68 tok/s, about the same as without them.
+
+| `serve.sh`, other measurements | |
+|---|---|
+| decode after a cached 28k / 122k prompt (one run) | 218 / 229 tok/s |
+| time to first token, follow-up turns in 5k–150k chats | 0.47 s median |
+| time to first token, new 147k prompt | 52 s |
+| EvalPlus HumanEval+ + MBPP+, greedy, thinking off (/542) | 440 with the kernels, 438 without |
+
+The EvalPlus run predates the linear-attention kernel (`b70_gdn`), the last one added; it has not been repeated since.
+Two changes are not bit-exact: the hyper-connection mixers run from int8 copies in one-chat steps, and the kernels round
+differently from the stock ones. The drafting changes only affect speed, because the target verifies every token.
+The comparison with Qwen3.8-27B is in [FINDINGS.md](FINDINGS.md#compared-with-qwen38-27b).
 
 Single greedy EvalPlus runs move by about ±5 on this server (two runs of the same full-precision config disagree on
 ~2.4% of top-1 tokens), so the EvalPlus rows are within noise of each other; the full-precision Qwen4 run scored 441.
@@ -42,11 +52,31 @@ See [FINDINGS.md](FINDINGS.md) for how each number was measured and what was tri
 4. `patches/encoder_effort_aliases.py`: the checkpoint's remote-code encoder accepts only `off/low/high/xhigh` and
    rejects `enable_thinking=false` combined with any other effort. The patch maps `medium→high`, `none→off`,
    `minimal→low`, `max→xhigh` and lets an explicit `enable_thinking` win. Re-apply after re-downloading the checkpoint.
-5. vLLM patches, both inert unless their env var is set: `patches/embed_uva.py` (`B70_EMBED_UVA=1`, hands
+5. vLLM patches, each inert unless its env var is set: `patches/embed_uva.py` (`B70_EMBED_UVA=1`, hands
    `embed_tokens` to vLLM's UVA offloader) and `patches/draft_vocab_trim.py` (`B70_DRAFT_VOCAB=98304`, MTP drafts score
    only the first 98,304 ids plus the special block; 99.94% of text and code tokens fall below that cut).
    `tools/check_draft_vocab_trim.py` compares the trimmed head with the full one on a GPU.
-6. `serve.sh` (env: `MODEL_DIR`, `DRAFT_DIR`, `KV`, `MAX_LEN`, `MTP`, `PORT`).
+6. `patches/decode_kernels.patch`, after the two scripts in step 5:
+   `patch -p1 -d "$(python -c 'import vllm,os;print(os.path.dirname(os.path.dirname(vllm.__file__)))')" < patches/decode_kernels.patch`.
+   It holds the hooks for the kernels, the int4 draft head, the top-k-first sampler and
+   [vllm#72148](https://github.com/vllm-project/vllm/pull/72148) (Apache-2.0, its author's work). Except for #72148,
+   everything in it is off unless its env var is set. Patch a copy of the package and point `PYTHONPATH` at it to keep
+   the original as a fallback.
+7. `VENV=/path/to/venv kernels/build.sh` compiles the kernels with oneAPI 2026.1 for the B70 (`bmg-g31-a0`). The
+   libraries link against that venv's torch, so rebuild them after a torch upgrade.
+8. `serve.sh` (env: `MODEL_DIR`, `DRAFT_DIR`, `KERNELS`, `KV`, `MAX_LEN`, `MTP`, `PORT`). `KERNELS=off` runs without them.
+
+## Kernels
+
+ESIMD kernels for steps of 1–8 rows; anything larger, and prompt reading, takes vLLM's stock path. Several ideas come from
+[Xenithium](https://github.com/Niluthon/Xenithium) (Apache-2.0); the code is our own.
+
+| kernel | replaces | µs per call, stock → ours |
+|---|---|---|
+| `b70_moe` | router, top-k, shared expert and routed experts | 192 → 127 |
+| `b70_hc_down`, `b70_hc_fused` | hyper-connection down projection; SiLU, up projection, gate and mean | 16.5 → 9.9 (down) |
+| `b70_dense` | int8 mixer and draft-layer products, int4 draft head | see FINDINGS |
+| `b70_gdn` | linear-attention convolution, delta rule and gated norm | 33 → 25 |
 
 `tools/finish_download.py` finishes an interrupted `hf download --local-dir` with `curl -C -` and sha256-checks every
 resumed file; restarted `hf download` runs start new partial files instead of resuming.
@@ -61,6 +91,11 @@ All scripts read `BASE_URL` and `MODEL`; corpus-based ones read `CORPUS_TEXT` an
 - `tests/toolrate.py [n]`: tool-call rate with two tools offered, across thinking off, Qwen's non-thinking sampling,
   `reasoning_effort: low` and thinking on.
 - `tests/effort_names.py`: every effort spelling clients send, through the full API path.
+- `tests/sampled_speed.py <tag>`: tok/s and tokens per step at default sampling: prose, code, thinking, 24k prompt.
+- `tests/step_cost.py`: milliseconds per decode step, greedy and with each sampling filter.
+- `tests/turns.py <tag>`: follow-up time to first token in 5k–150k chats, with a code planted in every turn.
+- `tools/check_moe.py`, `check_int8.py`, `check_gdn.py`: each kernel against the stock launches or a higher-precision
+  reference on real weights, then its time. They need an idle B70.
 - `tests/cache_determinism.py`: greedy answers on a long prompt, cold (cache-busted) vs reused prefix.
 
 Some reverse proxies reject Python's default `urllib` User-Agent; set one when testing through a public endpoint.
